@@ -11,7 +11,8 @@ TG_CHAT_ID    = os.environ.get("TG_CHAT_ID") or ""      # TG chat id,不填写�
 TG_BOT_TOKEN  = os.environ.get("TG_BOT_TOKEN") or ""    # TG bot token
 
 BASE_URL = "https://bot-hosting.net"
-SHOT_FAILED = os.environ.get("SHOT_FAILED", "turnstile_failed.png")
+SHOT_FAILED = os.environ.get("SHOT_FAILED", "failed.png")
+ALLOW_DIRECT_FALLBACK = os.environ.get("ALLOW_DIRECT_FALLBACK", "true").lower() == "true"
 
 if not (EMAIL and PASSWORD):
     print("ℹ️ 未配置 EMAIL 和 PASSWORD,脚本终止。")
@@ -73,6 +74,33 @@ def js(sb, script, default=None, errors=None):
                 errors.append(f"cdp.evaluate: {type(e2).__name__}: {e2}")
             return default
 
+def snapshot(sb, name=SHOT_FAILED):
+    try:
+        sb.save_screenshot(name)
+        print(f"📸 已保存现场截图: {name}")
+    except Exception as e:
+        print(f"⚠️ 截图失败: {e}")
+
+# 代理体检：不通就直接把 sing-box 日志打出来，别让报错变成"按钮找不到"
+def proxy_preflight(proxy_server: str) -> bool:
+    print(f"🔍 代理体检: {proxy_server}")
+    for i in range(1, 4):
+        try:
+            ip = get_current_ip(proxy_server)
+            print(f"✅ 代理可用，出口IP: {ip}")
+            return True
+        except Exception as e:
+            print(f"⚠️ 第 {i} 次通过代理取 IP 失败: {type(e).__name__}: {str(e)[:120]}")
+            time.sleep(2)
+    print("❌ 代理不通。sing-box 日志尾部:")
+    try:
+        with open("sing-box.log", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f.readlines()[-25:]:
+                print("   [sing-box] " + line.rstrip())
+    except Exception as e:
+        print(f"   (读不到 sing-box.log: {e})")
+    return False
+
 # Turnstile 定位失败时的现场诊断快照
 def diag_turnstile_dom(sb, errors=None):
     snap = js(sb, """
@@ -101,7 +129,7 @@ def diag_turnstile_dom(sb, errors=None):
 
 # ---------- 页面注入脚本 ----------
 # Turnstile token（隐藏域 或 官方 JS 接口），未通过时为空串
-# 注意: bot-hosting 的组件在页面里没有挂 window.turnstile，真正的 token 只在隐藏域里
+# 注意: bot-hosting 的组件没有挂 window.turnstile，真正的 token 只在隐藏域里
 TURNSTILE_TOKEN_JS = """
 var el = document.querySelector('input[name="cf-turnstile-response"]');
 if (el && el.value) return el.value;
@@ -114,6 +142,11 @@ TURNSTILE_EXISTS_JS = """
 return document.querySelector(
     'input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"], .cf-turnstile'
 ) !== null;
+"""
+
+PAGE_HEAD_JS = """
+var t = (document.body ? document.body.innerText : '') || '';
+return {title: document.title || '', url: location.href, head: t.replace(/\\s+/g, ' ').slice(0, 240)};
 """
 
 TS_COORDS_JS = """
@@ -205,7 +238,7 @@ def turnstile_token(sb) -> str:
     token = js(sb, TURNSTILE_TOKEN_JS, "")
     return token if isinstance(token, str) else ""
 
-# 关键: 只等不点。Turnstile 在干净 outlet 上 3~8 秒会自己通过，过早点击反而会打断自动验证
+# 关键: 先等不点。Turnstile 在干净出口上 3~8 秒自己会通过，过早点击反而打断自动验证
 def wait_turnstile_token(sb, timeout=30, poll=1.5) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -244,7 +277,7 @@ def _click_turnstile_by_coords(sb, locate_timeout=10) -> bool:
         print(f"⚠️ 底层点击失败: {e}")
         return False
 
-# 点击一次验证框：优先用 SeleniumBase 官方 UC 点击（pyautogui 真实鼠标，坐标由官方换算）
+# 点击一次验证框：优先 SeleniumBase 官方 UC 点击（pyautogui 真实鼠标，坐标官方换算）
 def click_turnstile_once(sb) -> bool:
     fn = getattr(sb, "uc_gui_click_captcha", None)
     if callable(fn):
@@ -267,7 +300,7 @@ def click_turnstile_once(sb) -> bool:
 
     return _click_turnstile_by_coords(sb)
 
-# 处理 Turnstile: 先耐心等自动通过 -> 不行再点 -> 点完还要再验证 token
+# 处理 Turnstile: 先耐心等自动通过 -> 不行再点 -> 点完必须回读 token
 def solve_turnstile(sb, tag="Turnstile", wait_first=30, click_rounds=3, wait_after_click=20) -> bool:
     if turnstile_token(sb):
         print(f"✅ {tag} 已通过(token 已在页面上)")
@@ -352,13 +385,6 @@ def get_expiry_from_dom(sb) -> str:
             pass
     return None
 
-def snapshot(sb, name=SHOT_FAILED):
-    try:
-        sb.save_screenshot(name)
-        print(f"📸 已保存现场截图: {name}")
-    except Exception as e:
-        print(f"⚠️ 截图失败: {e}")
-
 # 页面上的报错文案(登录失败时能看到 "Wrong email or password" 之类)
 def page_error_text(sb) -> str:
     txt = js(sb, """
@@ -401,19 +427,23 @@ def main():
 
     sb_kwargs = {"uc": True, "headless": HEADLESS, "locale_code": "en-US"}
 
+    # 先体检代理，再决定浏览器怎么起：代理挂了硬跑只会得到看不懂的报错
     if IS_PROXY:
-        print(f"🔗 挂载代理: {PROXY_SERVER}")
-        sb_kwargs["proxy"] = PROXY_SERVER
+        if proxy_preflight(PROXY_SERVER):
+            print(f"🔗 挂载代理: {PROXY_SERVER}")
+            sb_kwargs["proxy"] = PROXY_SERVER
+        else:
+            if not ALLOW_DIRECT_FALLBACK:
+                msg = "代理不可用(端口开着但流量被重置)，已中止"
+                print("❌ " + msg)
+                send_telegram_message(format_notification("❌ 登录失败", error=msg))
+                sys.exit(1)
+            print("⚠️ 代理不可用，按 ALLOW_DIRECT_FALLBACK=true 改为直连尝试(大概率过不了 Turnstile)")
+            IS_PROXY = False
     else:
         print("🍭 未使用代理，直连访问")
 
     with SB(**sb_kwargs) as sb:
-        try:
-            ip = get_current_ip(PROXY_SERVER if IS_PROXY else "")
-            print(f"📍 当前出口IP: {ip}")
-        except Exception as e:
-            print(f"⚠️ 获取出口 IP 失败: {e}")
-
         login_ok = False
         fail_reason = ""
 
@@ -427,13 +457,28 @@ def main():
                 sb.wait_for_ready_state_complete()
                 sb.sleep(2)
 
+                # 页面/代理体检：连 Continue 按钮都找不到，就不用往下走了
+                try:
+                    sb.wait_for_element_present('button[type="submit"]', timeout=20)
+                except Exception:
+                    head = js(sb, PAGE_HEAD_JS, {}) or {}
+                    snapshot(sb)
+                    raise RuntimeError(
+                        f"登录页没渲染出来(URL={head.get('url')}, Title={head.get('title')}, "
+                        f"页面文字={head.get('head')})"
+                    )
+
                 print("🖱️ 点击 Continue with email")
                 sb.click('button[type="submit"]')
-                # 等密码步骤渲染出来(轮询 input[type=password] 而不是硬等 12 秒)
+                # 等密码步骤渲染出来(轮询 input[type=password]，不硬等 12 秒)
                 try:
                     sb.wait_for_element_present('input[type="password"]', timeout=25)
                 except Exception:
-                    print("⚠️ 未等到密码输入框，继续尝试...")
+                    head = js(sb, PAGE_HEAD_JS, {}) or {}
+                    snapshot(sb)
+                    raise RuntimeError(
+                        f"密码步骤没出现(URL={head.get('url')}, 页面文字={head.get('head')})"
+                    )
                 sb.sleep(1)
 
                 print("📧 填写邮箱...")
@@ -451,7 +496,7 @@ def main():
                 else:
                     print("ℹ️ 未检测到 Turnstile 组件")
 
-                # 提交前最后确认一次 token，避免"没 token 也提交"这种无意义请求
+                # 提交前最后确认一次 token，避免"没 token 也提交"
                 if js(sb, TURNSTILE_EXISTS_JS, False) and not turnstile_token(sb):
                     fail_reason = "提交前 token 仍为空"
                     snapshot(sb)
@@ -473,8 +518,9 @@ def main():
                     snapshot(sb)
             except Exception as e:
                 if not fail_reason:
-                    fail_reason = f"{type(e).__name__}: {str(e)[:150]}"
-                print(f"❌ Password 登录过程异常: {type(e).__name__}: {str(e)[:150]}")
+                    fail_reason = f"{type(e).__name__}: {str(e)[:200]}"
+                print(f"❌ Password 登录过程异常: {fail_reason}")
+                snapshot(sb)
 
         if not login_ok:
             send_telegram_message(format_notification("❌ 登录失败", error=fail_reason or "Password 登录失败"))
