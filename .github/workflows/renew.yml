@@ -2,7 +2,7 @@ name: Auto Renew Bot-hosting
 
 on:
   schedule:
-    - cron: '00 22 */2 * *' # 每天UTC 1点 (北京时间9点, 一般都会推迟),自行根据服务到期时间调整
+    - cron: '00 22 */2 * *' # 每天UTC 22点 (北京时间次日6点, 一般都会推迟),自行根据服务到期时间调整
   workflow_dispatch:
 
 jobs:
@@ -23,16 +23,28 @@ jobs:
       - name: 🛠️ 安装系统依赖和 Python 依赖
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk jq wget
-          pip install seleniumbase requests
+          sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk jq wget python3-tk python3-dev
+          pip install seleniumbase requests pyautogui
           seleniumbase install chromedriver
 
       - name: ⚙ 设置代理 (sing-box)
+        id: proxy
         continue-on-error: true
         env:
           NODE_LINK: ${{ secrets.NODE_LINK }}
         run: |
+          if [ -z "$NODE_LINK" ]; then
+            echo "未配置 NODE_LINK，跳过代理，直连运行"
+            exit 0
+          fi
           bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
+          # 从 sing-box 配置里读出真实的本地监听端口，别再猜 1080
+          PORT=$(jq -r '[.inbounds[]? | select(.type=="mixed" or .type=="socks" or .type=="http") | .listen_port][0] // empty' sing-box-config.json 2>/dev/null || true)
+          PORT=${PORT:-1080}
+          echo "检测到本地代理端口: $PORT"
+          ss -ltnp 2>/dev/null | head -20 || true
+          curl -s --max-time 10 -x "http://127.0.0.1:$PORT" https://api.ip.sb/ip && echo "" || echo "代理连通性测试失败"
+          echo "proxy_server=http://127.0.0.1:$PORT" >> "$GITHUB_OUTPUT"
 
       - name: 🚀 运行续期脚本
         env:
@@ -40,8 +52,20 @@ jobs:
           PASSWORD: ${{ secrets.PASSWORD }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          # 关键: 装了代理就必须把开关传给 Python，否则脚本永远直连机房 IP
+          IS_PROXY: ${{ steps.proxy.outputs.proxy_server != '' }}
+          PROXY_SERVER: ${{ steps.proxy.outputs.proxy_server }}
         run: |
-          xvfb-run --auto-servernum python3 app.py
+          xvfb-run --auto-servernum --server-args="-screen 0 1400x1000x24" python3 app.py
+
+      - name: 📸 上传失败现场截图
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: turnstile-screenshot
+          path: turnstile_failed.png
+          if-no-files-found: ignore
+          retention-days: 3
 
       - name: 🧽 清理进程和临时文件
         if: always()
