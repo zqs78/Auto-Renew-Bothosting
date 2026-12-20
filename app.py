@@ -325,12 +325,29 @@ def handle_turnstile(sb) -> bool:
     print("🛡️ 处理 Turnstile 验证...")
     return solve_turnstile(sb)
 
+def _socks_scheme(url: str) -> str:
+    for pre in ("socks5://", "socks5h://", "socks://"):
+        if url.startswith(pre):
+            return "socks5h://" + url[len(pre):]
+    return url
+
+# requests 用的代理字典( socks 入口必须用 socks5h:// )
+def proxies_for_requests(url: str):
+    u = _socks_scheme(url.strip())
+    return {"http": u, "https": u}
+
+# Chrome --proxy-server 用的取值: http 入口去掉前缀, socks 入口保留 socks5://
+def proxy_for_chrome(url: str) -> str:
+    u = url.strip()
+    for pre in ("socks5://", "socks5h://", "socks://"):
+        if u.startswith(pre):
+            return "socks5://" + u[len(pre):]
+    return u.split("://", 1)[-1]
+
 # 获取当前出口ip
 def get_current_ip(proxy_server: str = "") -> str:
-    proxies = None
-    if proxy_server:
-        proxies = {"http": proxy_server, "https": proxy_server}
-    response = requests.get("https://api.ip.sb/ip", proxies=proxies, timeout=15)
+    proxies = proxies_for_requests(proxy_server) if proxy_server else None
+    response = requests.get("https://api.ip.sb/ip", proxies=proxies, timeout=20)
     response.raise_for_status()
     return response.text.strip()
 
@@ -422,7 +439,7 @@ def main():
     print("#" * 25)
 
     IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
-    PROXY_SERVER = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:1080"
+    PROXY_SERVER = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:1081"
     HEADLESS = os.environ.get("HEADLESS", "false").lower() == "true"
 
     sb_kwargs = {"uc": True, "headless": HEADLESS, "locale_code": "en-US"}
@@ -430,8 +447,9 @@ def main():
     # 先体检代理，再决定浏览器怎么起：代理挂了硬跑只会得到看不懂的报错
     if IS_PROXY:
         if proxy_preflight(PROXY_SERVER):
-            print(f"🔗 挂载代理: {PROXY_SERVER}")
-            sb_kwargs["proxy"] = PROXY_SERVER
+            chrome_proxy = proxy_for_chrome(PROXY_SERVER)
+            print(f"🔗 挂载代理: {PROXY_SERVER}  (Chrome: {chrome_proxy})")
+            sb_kwargs["proxy"] = chrome_proxy
         else:
             if not ALLOW_DIRECT_FALLBACK:
                 msg = "代理不可用(端口开着但流量被重置)，已中止"
