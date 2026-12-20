@@ -325,20 +325,27 @@ def handle_turnstile(sb) -> bool:
     print("🛡️ 处理 Turnstile 验证...")
     return solve_turnstile(sb)
 
+def _clean_proxy_url(url: str) -> str:
+    u = (url or "").strip()
+    while u.endswith("/"):
+        u = u[:-1]
+    return u
+
 def _socks_scheme(url: str) -> str:
+    u = _clean_proxy_url(url)
     for pre in ("socks5://", "socks5h://", "socks://"):
-        if url.startswith(pre):
-            return "socks5h://" + url[len(pre):]
-    return url
+        if u.startswith(pre):
+            return "socks5h://" + u[len(pre):]
+    return u
 
 # requests 用的代理字典( socks 入口必须用 socks5h:// )
 def proxies_for_requests(url: str):
-    u = _socks_scheme(url.strip())
+    u = _socks_scheme(url)
     return {"http": u, "https": u}
 
 # Chrome --proxy-server 用的取值: http 入口去掉前缀, socks 入口保留 socks5://
 def proxy_for_chrome(url: str) -> str:
-    u = url.strip()
+    u = _clean_proxy_url(url)
     for pre in ("socks5://", "socks5h://", "socks://"):
         if u.startswith(pre):
             return "socks5://" + u[len(pre):]
