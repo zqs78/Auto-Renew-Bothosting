@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: '00 22 */2 * *' # 每天UTC 22点 (北京时间次日6点, 一般都会推迟),自行根据服务到期时间调整
   workflow_dispatch:
+    inputs:
+      proxy_only:
+        description: '只测代理(约30秒)，不跑续期'
+        type: boolean
+        default: false
 
 jobs:
   Renew-bot:
@@ -23,30 +28,92 @@ jobs:
       - name: 🛠️ 安装系统依赖和 Python 依赖
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk jq wget python3-tk python3-dev
+          sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk jq wget curl python3-tk python3-dev
           pip install seleniumbase requests pyautogui
           seleniumbase install chromedriver
 
-      - name: ⚙ 设置代理 (sing-box)
+      - name: ⚙ 准备代理
         id: proxy
         continue-on-error: true
         env:
           NODE_LINK: ${{ secrets.NODE_LINK }}
+          DIRECT_PROXY: ${{ secrets.PROXY_SERVER }}
         run: |
-          if [ -z "$NODE_LINK" ]; then
-            echo "未配置 NODE_LINK，跳过代理，直连运行"
+          set -u
+          ok=0
+
+          # 方式一: 直接给一个 http(s)/socks5 代理，链路最短，最不容易出错
+          if [ -n "${DIRECT_PROXY}" ]; then
+            echo "使用手动配置的代理 (不走 sing-box)"
+            for i in 1 2 3; do
+              IP=$(curl -s --max-time 15 -x "$DIRECT_PROXY" https://api.ip.sb/ip || true)
+              if [ -n "$IP" ]; then
+                echo "✅ 代理出口 IP: $IP"
+                echo "proxy_server=$DIRECT_PROXY" >> "$GITHUB_OUTPUT"
+                ok=1; break
+              fi
+              echo "第 $i 次测试失败，重试..."; sleep 3
+            done
+            if [ "$ok" = "1" ]; then exit 0; fi
+            echo "::error::PROXY_SERVER 配置了但连不通，请检查 账号:密码@主机:端口"
+            exit 1
+          fi
+
+          # 方式二: 用 vmess/vless/... 节点链接，靠 sing-box 转本地混合端口
+          if [ -z "${NODE_LINK}" ]; then
+            echo "未配置 NODE_LINK / PROXY_SERVER，直连运行"
             exit 0
           fi
-          bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
-          # 从 sing-box 配置里读出真实的本地监听端口，别再猜 1080
+
+          case "$NODE_LINK" in
+            vmess://*|vless://*|trojan://*|hysteria2://*|tuic://*|anytls://*|socks5://*|ss://*)
+              echo "节点链接前缀正常: ${NODE_LINK%%://*}://..." ;;
+            *)
+              echo "::warning::NODE_LINK 看起来不是标准分享链接(应以 vmess:// / vless:// / trojan:// 等开头)，"
+              echo "::warning::很可能是从节点信息表里手工拼的字符串，sing-box 解析会失败或参数缺失" ;;
+          esac
+
+          bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh) || true
+
+          echo "=== sing-box 监听端口 ==="
+          (ss -ltnp 2>/dev/null || true) | head -20
+
           PORT=$(jq -r '[.inbounds[]? | select(.type=="mixed" or .type=="socks" or .type=="http") | .listen_port][0] // empty' sing-box-config.json 2>/dev/null || true)
           PORT=${PORT:-1080}
-          echo "检测到本地代理端口: $PORT"
-          ss -ltnp 2>/dev/null | head -20 || true
-          curl -s --max-time 10 -x "http://127.0.0.1:$PORT" https://api.ip.sb/ip && echo "" || echo "代理连通性测试失败"
-          echo "proxy_server=http://127.0.0.1:$PORT" >> "$GITHUB_OUTPUT"
+          echo "使用端口: $PORT"
+
+          if [ -f sing-box-config.json ]; then
+            echo "=== 生成的配置(敏感字段已打码) ==="
+            jq 'walk(if type=="object" then (if has("uuid") then .uuid="***" elif has("password") then .password="***" elif has("id") then .id="***" else . end) else . end)' sing-box-config.json 2>/dev/null | head -80 || head -80 sing-box-config.json
+          fi
+
+          for i in 1 2 3; do
+            IP=$(curl -s --max-time 20 -x "http://127.0.0.1:$PORT" https://api.ip.sb/ip || true)
+            if [ -n "$IP" ]; then
+              echo "✅ 代理出口 IP: $IP"
+              echo "proxy_server=http://127.0.0.1:$PORT" >> "$GITHUB_OUTPUT"
+              ok=1; break
+            fi
+            echo "第 $i 次测试失败，重试..."; sleep 3
+          done
+
+          if [ "$ok" != "1" ]; then
+            echo "=== curl 详细失败原因 ==="
+            curl -v --max-time 15 -x "http://127.0.0.1:$PORT" https://api.ip.sb/ip 2>&1 | tail -25 || true
+            echo "=== sing-box 日志尾部 ==="
+            tail -n 60 sing-box.log 2>/dev/null || echo "(没有 sing-box.log)"
+            echo "::error::节点监听正常但出网被重置，问题在节点参数(ws path / Host / SNI / UUID)或节点本身"
+            exit 1
+          fi
+
+      - name: 🛑 代理配置检查
+        if: steps.proxy.outcome == 'failure'
+        run: |
+          echo "::error::代理已配置但不可用。请修正 NODE_LINK(完整的 vmess:// 分享链接) 或改用 PROXY_SERVER 直连代理。"
+          exit 1
 
       - name: 🚀 运行续期脚本
+        if: ${{ !inputs.proxy_only }}
         env:
           EMAIL: ${{ secrets.EMAIL }}
           PASSWORD: ${{ secrets.PASSWORD }}
@@ -62,8 +129,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: turnstile-screenshot
-          path: turnstile_failed.png
+          name: failed-screenshot
+          path: "*.png"
           if-no-files-found: ignore
           retention-days: 3
 
